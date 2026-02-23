@@ -81,4 +81,25 @@ bun run src/index.ts upload --path ./.archive --dataset pnsk-lab/scratch-archive
 
 - 空行は無視されます
 - 重複 ID は自動で除外されます
-- 有効範囲は `1` から `1282453125` です
+- 有効範囲は `1` から `1_300_000_000` です
+
+### 3. `make-project-list-from-users`（ユーザー一覧からプロジェクト ID を作成）
+
+```bash
+bun run src/index.ts make-project-list-from-users users.txt projects.txt
+bun run src/index.ts make-project-list-from-users --concurrency 50 users.txt projects.txt
+```
+
+`users.txt` には 1 行 1 ユーザー名で記述します。  
+`users.json` では `string[]` として扱います。
+
+```bash
+bun run src/index.ts make-project-list-from-users users.txt projects.txt
+bun run src/index.ts make-project-list-from-users users.json projects.txt
+```
+
+- `projects.txt` には重複を除外した `project_id` を 1 行ずつ出力します
+- `404` ユーザーは警告してスキップします。
+- `projects.txt` は追記方式で書き込むため、処理件数が多い場合でも進捗表示に合わせて段階的にファイルが増えていきます。
+- TTY 環境では色付きの進捗ダッシュボードを表示します。
+- `--concurrency` 未指定時のデフォルトは `50` です。

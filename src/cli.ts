@@ -6,24 +6,33 @@ import {
   SCRATCH_PROJECT_ID_MAX,
   SCRATCH_PROJECT_ID_MIN,
 } from "./constants.ts";
-import type { CliOptions, ScrapeOptions, UploadOptions } from "./types.ts";
+import type {
+  CliOptions,
+  MakeProjectListFromUsersOptions,
+  ScrapeOptions,
+  UploadOptions,
+} from "./types.ts";
 
 export function printUsage(): void {
   const usage = `
 Usage:
   bun run src/index.ts scrape [--project-files <path>] [--out <dir>] [--dataset <repo>] [--skip-existing] [--cache-dir <dir>] [--concurrency <n>]
   bun run src/index.ts upload [--path <dir>] [--dataset <repo>]
+  bun run src/index.ts make-project-list-from-users [--concurrency <n>] <users.txt|users.json> <projects.txt>
 
 Examples:
   bun run src/index.ts scrape
   bun run src/index.ts scrape --project-files ids.txt --out . --skip-existing
   bun run src/index.ts upload --path ${ARCHIVE_ROOT_DIRNAME} --dataset pnsk-lab/scratch-archive
+  bun run src/index.ts make-project-list-from-users users.txt projects.txt
 
 Notes:
   scrape runs continuously until Ctrl+C.
   scrape writes archive data under <out>/${ARCHIVE_ROOT_DIRNAME}/ (projects/, assets/).
   With --project-files, project IDs are read from a newline-delimited text file and processed in random order.
   Without --project-files, project IDs are randomly selected from ${SCRATCH_PROJECT_ID_MIN}-${SCRATCH_PROJECT_ID_MAX}.
+  make-project-list-from-users reads users and writes each shared project ID to one output file, one project ID per line.
+  make-project-list-from-users concurrency defaults to 50.
   Default scrape concurrency is ${DEFAULT_CONCURRENCY}.
 `;
   console.log(usage.trim());
@@ -179,6 +188,66 @@ function parseUploadOptions(args: string[]): UploadOptions {
   };
 }
 
+function parseMakeProjectListFromUsersOptions(args: string[]): MakeProjectListFromUsersOptions {
+  const userListPathCandidates: string[] = [];
+  const outputPathCandidates: string[] = [];
+  let concurrency = 50;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      continue;
+    }
+
+    if (arg === "--concurrency") {
+      concurrency = parsePositiveInteger(requireOptionValue(args, i, "--concurrency"), "--concurrency");
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--concurrency=")) {
+      const value = arg.slice("--concurrency=".length).trim();
+      if (!value) {
+        throw new Error("Missing value for --concurrency");
+      }
+      concurrency = parsePositiveInteger(value, "--concurrency");
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      throw new Error(`Unknown option for make-project-list-from-users: ${arg}`);
+    }
+    if (outputPathCandidates.length > 0) {
+      throw new Error(`Unexpected positional argument: ${arg}`);
+    }
+    if (userListPathCandidates.length === 0) {
+      userListPathCandidates.push(arg);
+      continue;
+    }
+    outputPathCandidates.push(arg);
+  }
+
+  const userListPath = userListPathCandidates[0];
+  const outputPath = outputPathCandidates[0];
+  if (!userListPath || !outputPath) {
+    throw new Error(
+      "Invalid arguments for make-project-list-from-users. Usage: make-project-list-from-users [--concurrency <n>] <users.txt|users.json> <projects.txt>",
+    );
+  }
+
+  if (userListPathCandidates.length !== 1) {
+    throw new Error("Invalid arguments for make-project-list-from-users. Usage: make-project-list-from-users [--concurrency <n>] <users.txt|users.json> <projects.txt>");
+  }
+  if (outputPathCandidates.length !== 1) {
+    throw new Error("Invalid arguments for make-project-list-from-users. Usage: make-project-list-from-users [--concurrency <n>] <users.txt|users.json> <projects.txt>");
+  }
+
+  return {
+    command: "make-project-list-from-users",
+    userListPath,
+    outputPath,
+    concurrency,
+  };
+}
+
 export function parseCli(argv: string[]): CliOptions | null {
   const [command, ...rest] = argv;
   if (!command || command === "-h" || command === "--help" || command === "help") {
@@ -189,6 +258,9 @@ export function parseCli(argv: string[]): CliOptions | null {
   }
   if (command === "upload") {
     return parseUploadOptions(rest);
+  }
+  if (command === "make-project-list-from-users") {
+    return parseMakeProjectListFromUsersOptions(rest);
   }
   throw new Error(`Unknown command: ${command}`);
 }

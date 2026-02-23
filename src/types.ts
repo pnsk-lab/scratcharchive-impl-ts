@@ -40,4 +40,11 @@ export interface UploadOptions {
   dataset: string;
 }
 
-export type CliOptions = ScrapeOptions | UploadOptions;
+export interface MakeProjectListFromUsersOptions {
+  command: "make-project-list-from-users";
+  userListPath: string;
+  outputPath: string;
+  concurrency: number;
+}
+
+export type CliOptions = ScrapeOptions | UploadOptions | MakeProjectListFromUsersOptions;

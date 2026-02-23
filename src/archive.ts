@@ -1,7 +1,8 @@
 import { constants as fsConstants } from "node:fs";
-import { access, mkdir, readdir, readFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import pLimit from "p-limit";
 import { ARCHIVE_ROOT_DIRNAME, SCRATCH_PROJECT_ID_MAX, SCRATCH_PROJECT_ID_MIN } from "./constants.ts";
 import { getExistingRemoteAssetNames, remoteSnapshotExists } from "./huggingface.ts";
 import {
@@ -9,11 +10,18 @@ import {
   extractAssetFilenames,
   fetchBinary,
   fetchProjectInfo,
+  ScratchApiError,
   fetchProjectJson,
+  fetchUserProjectIds,
   maybeGetThumbnailExtension,
   toSnapshotDirName,
 } from "./scratch.ts";
-import type { ScrapeOptions, UnknownObject, UploadOptions } from "./types.ts";
+import type {
+  MakeProjectListFromUsersOptions,
+  ScrapeOptions,
+  UnknownObject,
+  UploadOptions,
+} from "./types.ts";
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -272,6 +280,83 @@ async function readProjectIdsFromFile(filePath: string): Promise<number[]> {
   }
 
   return ids;
+}
+
+function normalizeUsername(value: string, lineNumber: number, filePath: string): string {
+  const username = value.trim();
+  if (!username) {
+    throw new Error(`Invalid username at ${filePath}:${lineNumber} -> ${value}`);
+  }
+  return username;
+}
+
+function parseUsersFromText(raw: string, filePath: string): string[] {
+  const lines = raw.split(/\r?\n/);
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+
+    const username = normalizeUsername(trimmed, index + 1, filePath);
+    if (seen.has(username)) {
+      continue;
+    }
+    seen.add(username);
+    names.push(username);
+  }
+
+  if (names.length === 0) {
+    throw new Error(`No usernames found in ${filePath}`);
+  }
+  return names;
+}
+
+function parseUsersFromJson(raw: string, filePath: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`Failed to parse users JSON file: ${filePath}`);
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Invalid users JSON format: expected string[] in ${filePath}`);
+  }
+
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, item] of parsed.entries()) {
+    if (typeof item !== "string") {
+      throw new Error(`Invalid username entry at ${filePath}:${index + 1}, expected string`);
+    }
+    const username = normalizeUsername(item, index + 1, filePath);
+    if (seen.has(username)) {
+      continue;
+    }
+    seen.add(username);
+    names.push(username);
+  }
+
+  if (names.length === 0) {
+    throw new Error(`No usernames found in ${filePath}`);
+  }
+  return names;
+}
+
+async function readUserListFromFile(filePath: string): Promise<string[]> {
+  const raw = await readFile(filePath, "utf8");
+  const trimmed = raw.trim();
+  if (filePath.toLowerCase().endsWith(".json")) {
+    return parseUsersFromJson(raw, filePath);
+  }
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return parseUsersFromJson(raw, filePath);
+  }
+  return parseUsersFromText(raw, filePath);
 }
 
 class ScrapeDashboard {
@@ -776,6 +861,180 @@ export async function runScrape(options: ScrapeOptions): Promise<void> {
 
 export async function runUpload(options: UploadOptions): Promise<void> {
   await Bun.$`hf upload-large-folder --repo-type dataset ${options.dataset} ${options.path}`;
+}
+
+export async function runMakeProjectListFromUsers(
+  options: MakeProjectListFromUsersOptions,
+): Promise<void> {
+  const usernames = await readUserListFromFile(options.userListPath);
+  const projectIds = new Set<number>();
+  let skippedUsers = 0;
+  const isTty = Boolean(process.stdout.isTTY);
+  const startAt = Date.now();
+  const spinnerFrames = ["◐", "◓", "◑", "◒"];
+  let spinnerIndex = 0;
+  const activeUsers = new Set<string>();
+  let processedUsers = 0;
+  let newlyAddedProjects = 0;
+  const recentEvents: string[] = [];
+  let renderTimer: ReturnType<typeof setInterval> | null = null;
+
+  const pushEvent = (line: string): void => {
+    recentEvents.unshift(line);
+    if (recentEvents.length > EVENT_HISTORY_LIMIT) {
+      recentEvents.pop();
+    }
+    if (!isTty) {
+      console.log(line);
+    }
+  };
+
+  const render = (): void => {
+    if (!isTty) {
+      return;
+    }
+
+    const elapsedMs = Date.now() - startAt;
+    const elapsedSeconds = Math.floor(elapsedMs / 1000);
+    const elapsedMinutes = Math.floor(elapsedSeconds / 60);
+    const seconds = elapsedSeconds % 60;
+    const spinner = spinnerFrames[spinnerIndex % spinnerFrames.length];
+    spinnerIndex += 1;
+
+    const lines: string[] = [];
+    lines.push(
+      `${paint("project list builder", ANSI.bold, ANSI.green)} ${paint("[RUNNING]", ANSI.bold, ANSI.cyan)} ${paint(`[${spinner}]`, ANSI.blue)}`,
+    );
+    lines.push(
+      `${paint("Input", ANSI.bold)}: ${options.userListPath}  ${paint("Output", ANSI.bold)}: ${options.outputPath}`,
+    );
+    lines.push(
+      `${paint("Users", ANSI.bold)}: ${processedUsers}/${usernames.length}  ${paint("Added", ANSI.bold)}: ${newlyAddedProjects}  ${paint("Skipped", ANSI.bold)}: ${skippedUsers}`,
+    );
+    lines.push(
+      `${paint("Current", ANSI.bold)}: ${[...activeUsers].slice(0, 3).join(", ") || "-"}  ${paint("Elapsed", ANSI.bold)}: ${elapsedMinutes}m ${String(seconds).padStart(2, "0")}s`,
+    );
+    lines.push(
+      `${paint("Parallel", ANSI.bold)}: ${activeUsers.size}/${options.concurrency}`,
+    );
+    lines.push("");
+    lines.push(paint("Log", ANSI.bold, ANSI.magenta));
+    if (recentEvents.length > 0) {
+      lines.push(...recentEvents.slice(0, 4));
+    } else {
+      lines.push(`${paint("[idle]", ANSI.dim)} waiting`);
+    }
+
+    process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
+  };
+
+  const stopRender = (): void => {
+    if (renderTimer) {
+      clearInterval(renderTimer);
+      renderTimer = null;
+    }
+  };
+
+  const writeProjectIds = async (newProjectIds: Iterable<number>): Promise<number> => {
+    const bufferLimit = 16_384;
+    let count = 0;
+    const lines: string[] = [];
+    let bufferedLength = 0;
+
+    for (const id of newProjectIds) {
+      const line = `${id}\n`;
+      lines.push(line);
+      bufferedLength += line.length;
+      count += 1;
+      if (bufferedLength >= bufferLimit) {
+        await appendFile(options.outputPath, lines.join(""), "utf8");
+        lines.length = 0;
+        bufferedLength = 0;
+      }
+    }
+
+    if (lines.length > 0) {
+      await appendFile(options.outputPath, lines.join(""), "utf8");
+    }
+
+    return count;
+  };
+
+  const writeUserProjects = async (username: string): Promise<void> => {
+    const ids = await fetchUserProjectIds(username);
+    const uniqueIds: number[] = [];
+
+    for (const id of ids) {
+      if (!projectIds.has(id)) {
+        projectIds.add(id);
+        uniqueIds.push(id);
+      }
+    }
+
+    if (uniqueIds.length > 0) {
+      const added = await writeProjectIds(uniqueIds);
+      newlyAddedProjects += added;
+      pushEvent(
+        `${paint("[+]", ANSI.bold, ANSI.green)} ${username} ${paint(`[+${added}]`, ANSI.bold, ANSI.cyan)} new ids`,
+      );
+    } else {
+      pushEvent(`${paint("[-]", ANSI.dim)} ${username}`);
+    }
+  };
+
+  await writeFile(options.outputPath, "", "utf8");
+  renderTimer = setInterval(() => {
+    render();
+  }, 80);
+
+  if (isTty) {
+    process.stdout.write("\x1b[?25l");
+  }
+  render();
+  try {
+    const limit = pLimit(options.concurrency);
+    const tasks = usernames.map((username) =>
+      limit(async () => {
+        activeUsers.add(username);
+        try {
+          await writeUserProjects(username);
+        } catch (error: unknown) {
+          if (error instanceof ScratchApiError && error.status === 404) {
+            skippedUsers += 1;
+            pushEvent(`${paint("[WARN]", ANSI.bold, ANSI.yellow)} ${username} not found`);
+            return;
+          }
+          throw error;
+        } finally {
+          activeUsers.delete(username);
+          processedUsers += 1;
+          if (isTty) {
+            render();
+          }
+        }
+      }),
+    );
+    await Promise.all(tasks);
+
+    render();
+  } finally {
+    stopRender();
+    if (isTty) {
+      process.stdout.write("\x1b[2J\x1b[H");
+      process.stdout.write("\x1b[?25h");
+      const finalElapsedMs = Date.now() - startAt;
+      const finalElapsedMinutes = Math.floor(finalElapsedMs / 60_000);
+      const finalSeconds = Math.floor((finalElapsedMs % 60_000) / 1000);
+      const summary =
+        `${paint("[DONE]", ANSI.bold, ANSI.green)} users=${usernames.length} skipped=${skippedUsers} unique_projects=${newlyAddedProjects}`;
+      console.log(`${summary} output=${options.outputPath}`);
+      console.log(`elapsed: ${String(finalElapsedMinutes).padStart(2, "0")}:${String(finalSeconds).padStart(2, "0")}`);
+    } else {
+      console.log(
+        `[done] users=${usernames.length}, skipped=${skippedUsers}, unique_projects=${newlyAddedProjects}, output=${options.outputPath}`,
+      );
+    }
+  }
 }
 
 if (!isMainThread) {

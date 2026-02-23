@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { runScrape, runUpload } from "./archive.ts";
+import { runMakeProjectListFromUsers, runScrape, runUpload } from "./archive.ts";
 import { parseCli, printUsage } from "./cli.ts";
 
 try {
@@ -12,8 +12,10 @@ try {
 
   if (options.command === "scrape") {
     await runScrape(options);
-  } else {
+  } else if (options.command === "upload") {
     await runUpload(options);
+  } else {
+    await runMakeProjectListFromUsers(options);
   }
 } catch (error: unknown) {
   const message = error instanceof Error ? error.message : String(error);

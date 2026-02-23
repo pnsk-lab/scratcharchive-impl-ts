@@ -1,9 +1,21 @@
 import {
   SCRATCH_ASSET_API_BASE,
+  SCRATCH_API_BASE,
   SCRATCH_INFO_API_BASE,
   SCRATCH_PROJECT_API_BASE,
 } from "./constants.ts";
 import type { ScratchAssetEntry, ScratchProjectFile, ScratchProjectInfo } from "./types.ts";
+
+const SCRATCH_USER_PROJECTS_PAGE_SIZE = 40;
+
+export class ScratchApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 export function toSnapshotDirName(iso8601: string): string {
   return iso8601.replaceAll(":", "-");
@@ -80,6 +92,66 @@ export async function fetchProjectInfo(projectId: number): Promise<{
     text,
     info,
   };
+}
+
+export async function fetchUserProjectIds(username: string): Promise<number[]> {
+  const normalized = username.trim();
+  if (!normalized) {
+    throw new Error("username is empty");
+  }
+
+  const encodedUsername = encodeURIComponent(normalized);
+  const projectIds: number[] = [];
+  let offset = 0;
+
+  while (true) {
+    const response = await fetch(
+      `${SCRATCH_API_BASE}/users/${encodedUsername}/projects?offset=${offset}&limit=${SCRATCH_USER_PROJECTS_PAGE_SIZE}`,
+    );
+    const text = await response.text();
+    if (!response.ok) {
+      throw new ScratchApiError(
+        response.status,
+        `Failed to fetch projects for ${normalized}: HTTP ${response.status}`,
+      );
+    }
+
+    let projectsRaw: unknown;
+    try {
+      projectsRaw = JSON.parse(text) as unknown;
+    } catch {
+      throw new Error(`Failed to parse shared project list for ${normalized}`);
+    }
+
+    if (!Array.isArray(projectsRaw)) {
+      throw new Error(`Unexpected response format for ${normalized}: not an array`);
+    }
+
+    if (projectsRaw.length === 0) {
+      break;
+    }
+
+    for (const [index, project] of projectsRaw.entries()) {
+      if (!project || typeof project !== "object") {
+        throw new Error(`Unexpected project data format for ${normalized} at offset ${offset}`);
+      }
+      const rawProject = project as Partial<Record<"id", unknown>>;
+      const rawId = rawProject.id;
+      const value =
+        typeof rawId === "number" ? rawId : typeof rawId === "string" && /^\d+$/.test(rawId) ? Number(rawId) : null;
+      if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+        throw new Error(`Invalid project id for ${normalized} at offset ${offset}, index ${index}`);
+      }
+      projectIds.push(value);
+    }
+
+    if (projectsRaw.length < SCRATCH_USER_PROJECTS_PAGE_SIZE) {
+      break;
+    }
+    offset += projectsRaw.length;
+  }
+
+  return projectIds;
 }
 
 export async function fetchProjectJson(projectId: number, projectToken?: string): Promise<{
